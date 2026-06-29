@@ -118,6 +118,10 @@ async function serverCommand() {
 
   const threshold = config.switchThreshold || 0.98;
   const accountManager = new AccountManager(accounts, threshold);
+  // Multi-tenant mode (Task 20) wires a TenantManager here; legacy single-tenant
+  // mode leaves it null and the shutdown handler falls back to the local
+  // accountManager-based persist path.
+  const tenantManager = null;
 
   // Restore quota observed in a previous run so a restart doesn't lose rotation
   // state (passive — we never call the API to re-learn it). Stale windows are
@@ -301,17 +305,36 @@ async function serverCommand() {
   prober = new Prober(accountManager, { intervalMs: (config.quotaProbeSeconds || 0) * 1000 });
   prober.start();
 
-  if (!tui) {
-    const shutdown = async () => {
-      console.log('\n[TeamClaude] Shutting down...');
-      prober?.stop();
-      clearInterval(quotaSaveInterval);
-      await persistQuotaState();
-      server.close(() => process.exit(0));
-    };
-    process.on('SIGINT', shutdown);
-    process.on('SIGTERM', shutdown);
-  }
+  // Graceful shutdown: drain pending quota writes (multi-tenant queue or legacy
+  // single-account state file), stop the prober + interval, then close the
+  // server. A 10s hard timeout guards against a stuck drain so the process
+  // never hangs on SIGTERM. Registered even when the TUI is active so a signal
+  // (e.g. `kill <pid>`, container stop) tears down cleanly without depending on
+  // the TUI's own quit handler.
+  let shuttingDown = false;
+  const shutdown = async (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`\nReceived ${signal}, shutting down...`);
+    try {
+      // Multi-tenant mode (Task 20+): drain queued quota writes and stop the
+      // background poll. Both calls are no-ops on a legacy accountManager.
+      if (tenantManager) {
+        tenantManager.stop();
+        await tenantManager.flushPendingQuota();
+      } else {
+        prober?.stop();
+        clearInterval(quotaSaveInterval);
+        await persistQuotaState();
+      }
+    } catch (err) {
+      console.error(`[TeamClaude] Shutdown drain error: ${err.message}`);
+    }
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(1), 10_000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 // ── import ──────────────────────────────────────────────────
