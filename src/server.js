@@ -72,6 +72,27 @@ async function handleOnboard(req, res, config) {
     }
   }
 
+  if (url.pathname === '/onboard/callback') {
+    const code = url.searchParams.get('code');
+    const state = url.searchParams.get('state');
+    if (!code || !state) {
+      res.writeHead(400);
+      return res.end('Missing code or state');
+    }
+    try {
+      const { completeOnboarding } = await import('./oauth-onboard.js');
+      const { makeEncryptor } = await import('./encryptor.js');
+      const encryptor = makeEncryptor();
+      await completeOnboarding(config._db, inviteToken, { code, state }, { encryptor });
+      res.writeHead(302, { Location: '/onboard/done' });
+      return res.end();
+    } catch (err) {
+      console.error('[onboard] callback failed:', err);
+      res.writeHead(400, { 'Content-Type': 'text/plain' });
+      return res.end(`Onboarding failed: ${err.message}`);
+    }
+  }
+
   // /onboard/callback handled in Task 16
   res.writeHead(404);
   res.end('Not found');
