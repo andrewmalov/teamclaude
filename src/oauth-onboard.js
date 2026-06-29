@@ -41,11 +41,9 @@ export async function completeOnboarding(db, inviteToken, { code, state }, { enc
   if (!inv) throw new Error('invite not found');
   if (inv.expiresAt < new Date()) throw new Error('invite expired');
   if (!inv.oauthState) throw new Error('onboarding not started');
-
-  // oauthState may be stored as either bare state or "state::verifier" for
-  // backwards-compat / forward-compat with tests that only assert the state.
-  const [savedState] = inv.oauthState.split('::');
-  if (savedState !== state) throw new Error('state mismatch');
+  if (inv.oauthState !== state) throw new Error('state mismatch');
+  const { codeVerifier } = inv;
+  if (!codeVerifier) throw new Error('code verifier missing');
 
   // Exchange code for tokens at Anthropic's OAuth endpoint.
   const tokenRes = await fetch(OAUTH_TOKEN, {
@@ -56,6 +54,7 @@ export async function completeOnboarding(db, inviteToken, { code, state }, { enc
       state,
       grant_type: 'authorization_code',
       client_id: OAUTH_CLIENT_ID,
+      code_verifier: codeVerifier,
     }),
   });
   if (!tokenRes.ok) {

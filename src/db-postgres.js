@@ -133,23 +133,24 @@ export function createPostgresDb({ url, schema = 'teamclaude' }) {
     // Invites
     async listInvites(tenantId) {
       const r = await q(
-        `SELECT token, tenant_id, label, consumed_at, oauth_state, created_at, expires_at
+        `SELECT token, tenant_id, label, consumed_at, oauth_state, code_verifier, created_at, expires_at
          FROM ${schema}.tenant_invites WHERE tenant_id=$1 ORDER BY created_at DESC`, [tenantId]);
       return r.rows.map(mapInvite);
     },
     async upsertInvite(inv) {
       const r = await q(
         `INSERT INTO ${schema}.tenant_invites
-           (token, tenant_id, label, consumed_at, oauth_state, created_at, expires_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7)
+           (token, tenant_id, label, consumed_at, oauth_state, code_verifier, created_at, expires_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
          ON CONFLICT (token) DO UPDATE SET
            label = EXCLUDED.label,
            consumed_at = EXCLUDED.consumed_at,
            oauth_state = EXCLUDED.oauth_state,
+           code_verifier = EXCLUDED.code_verifier,
            expires_at = EXCLUDED.expires_at
-         RETURNING token, tenant_id, label, consumed_at, oauth_state, created_at, expires_at`,
+         RETURNING token, tenant_id, label, consumed_at, oauth_state, code_verifier, created_at, expires_at`,
         [inv.token, inv.tenantId, inv.label ?? null, inv.consumedAt ?? null,
-         inv.oauthState ?? null, inv.createdAt ?? new Date(), inv.expiresAt]);
+         inv.oauthState ?? null, inv.codeVerifier ?? null, inv.createdAt ?? new Date(), inv.expiresAt]);
       return mapInvite(r.rows[0]);
     },
     async deleteInvite(token) {
@@ -209,6 +210,7 @@ function mapInvite(row) {
     label: row.label,
     consumedAt: row.consumed_at,
     oauthState: row.oauth_state,
+    codeVerifier: row.code_verifier,
     createdAt: row.created_at,
     expiresAt: row.expires_at,
   };

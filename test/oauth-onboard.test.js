@@ -25,13 +25,27 @@ test('completeOnboarding: rejects on state mismatch', async () => {
   const db = createMemoryDb();
   await db.upsertTenant({ id: 't', displayName: 'T' });
   await db.upsertInvite({
-    token: 'tk', tenantId: 't', label: null, consumedAt: null, oauthState: 'expected-state::verifier',
+    token: 'tk', tenantId: 't', label: null, consumedAt: null, oauthState: 'expected-state',
+    codeVerifier: 'some-verifier',
     createdAt: new Date(), expiresAt: new Date(Date.now() + 86_400_000),
   });
   await assert.rejects(
     completeOnboarding(db, 'tk', { code: 'abc', state: 'wrong' }, { encryptor: ENC }),
     /state mismatch/
   );
+});
+
+test('startOnboarding: persists codeVerifier alongside state', async () => {
+  const db = createMemoryDb();
+  await db.upsertTenant({ id: 't', displayName: 'T' });
+  await db.upsertInvite({
+    token: 'tk', tenantId: 't', label: null, consumedAt: null, oauthState: null,
+    createdAt: new Date(), expiresAt: new Date(Date.now() + 86_400_000),
+  });
+  await startOnboarding(db, 'tk', { redirectUri: 'https://example.com/cb' });
+  const inv = (await db.listInvites('t'))[0];
+  assert.ok(inv.codeVerifier, 'codeVerifier must be persisted');
+  assert.ok(inv.codeVerifier.length > 20, 'codeVerifier should be a real PKCE verifier');
 });
 
 test('completeOnboarding: rejects on missing invite', async () => {

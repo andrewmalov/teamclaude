@@ -63,6 +63,8 @@ CREATE TABLE IF NOT EXISTS teamclaude.tenant_invites (
 CREATE INDEX IF NOT EXISTS tenant_invites_tenant_idx
   ON teamclaude.tenant_invites (tenant_id);
 
+ALTER TABLE teamclaude.tenant_invites ADD COLUMN IF NOT EXISTS code_verifier TEXT;
+
 CREATE TABLE IF NOT EXISTS teamclaude.schema_version (
   version    INTEGER PRIMARY KEY
 );
