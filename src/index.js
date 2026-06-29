@@ -72,6 +72,10 @@ switch (command) {
     await probeCommand();
     process.exit(0);
     break;
+  case 'tenant':
+    await tenantCommand(args.slice(1));
+    process.exit(0);
+    break;
   case 'help':
   case '--help':
   case '-h':
@@ -1176,4 +1180,89 @@ function handleServerListenError(err, port) {
     console.error(`[TeamClaude] Failed to listen on port ${port}: ${err.message}`);
   }
   process.exit(1);
+}
+
+// ── tenant ─────────────────────────────────────────────────
+
+async function tenantCommand(args) {
+  const sub = args[0];
+  const config = await loadOrCreateConfig();
+  const { createPostgresDb } = await import('./db-postgres.js');
+  const { createMemoryDb } = await import('./db-memory.js');
+  const { createTenantOps } = await import('./tenant-ops.js');
+  const dbUrl = config.db?.url || process.env.TEAMCLAUDE_DB_URL;
+  const adapter = process.env.TEAMCLAUDE_DB_ADAPTER || (dbUrl ? 'postgres' : 'memory');
+  const db = adapter === 'postgres'
+    ? createPostgresDb({ url: dbUrl, schema: config.db?.schema || 'teamclaude' })
+    : createMemoryDb();
+  await db.init();
+  const ops = createTenantOps({ db });
+
+  try {
+    switch (sub) {
+      case 'create': {
+        const id = args[1];
+        const nameFlag = args.indexOf('--name');
+        const displayName = nameFlag !== -1 ? args[nameFlag + 1] : id;
+        const t = await ops.createTenant({ id, displayName });
+        console.log(`Created tenant ${t.id} (${t.displayName})`);
+        break;
+      }
+      case 'list': {
+        const all = await ops.listTenants();
+        for (const t of all) {
+          console.log(`${t.disabled ? '✗' : '✓'}  ${t.id}\t${t.displayName}`);
+        }
+        break;
+      }
+      case 'show': {
+        const t = await ops.getTenant(args[1]);
+        if (!t) { console.error('Tenant not found'); process.exit(1); }
+        console.log(JSON.stringify(t, null, 2));
+        break;
+      }
+      case 'remove': {
+        await ops.removeTenant(args[1]);
+        console.log(`Removed ${args[1]}`);
+        break;
+      }
+      case 'set': {
+        if (args[1] !== 'disabled') {
+          console.error('Usage: teamclaude tenant set disabled <id> <true|false>');
+          process.exit(1);
+        }
+        await ops.setDisabled(args[2], args[3] === 'true');
+        console.log(`Set ${args[2]} disabled=${args[3]}`);
+        break;
+      }
+      case 'invite': {
+        const id = args[1];
+        const labelFlag = args.indexOf('--label');
+        const label = labelFlag !== -1 ? args[labelFlag + 1] : null;
+        const inv = await ops.createInvite(id, { label });
+        const url = `${process.env.TEAMCLAUDE_PUBLIC_URL || 'http://localhost:3456'}/onboard?t=${inv.token}`;
+        console.log(`Invite token: ${inv.token}`);
+        console.log(`Send this URL to the user:\n  ${url}`);
+        break;
+      }
+      case 'invites': {
+        const list = await ops.listInvites(args[1]);
+        for (const inv of list) {
+          const status = inv.consumedAt ? 'consumed' : (inv.expiresAt < new Date() ? 'expired' : 'active');
+          console.log(`${inv.token}\t${status}\t${inv.label || ''}`);
+        }
+        break;
+      }
+      case 'invite-revoke': {
+        await ops.revokeInvite(args[1]);
+        console.log(`Revoked ${args[1]}`);
+        break;
+      }
+      default:
+        console.error(`Usage: teamclaude tenant <create|list|show|remove|set|invite|invites|invite-revoke> [...]`);
+        process.exit(1);
+    }
+  } finally {
+    await db.close();
+  }
 }
