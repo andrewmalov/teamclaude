@@ -15,7 +15,7 @@ const HOP_BY_HOP_HEADERS = new Set([
 
 export function createProxyServer(accountManager, config, hooks = {}, sx = null) {
   const upstream = config.upstream || 'https://api.anthropic.com';
-  const proxyApiKey = config.proxy?.apiKey;
+  const proxyApiKey = config.internalApiKey;
   const logDir = config.logDir || null;
   let requestCounter = 0;
 

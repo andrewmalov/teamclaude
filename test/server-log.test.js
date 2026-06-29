@@ -28,7 +28,7 @@ test('reverse-proxy logs a non-streaming JSON response (pretty, masked)', { time
     res.end(JSON.stringify({ id: 'msg_1', usage: { input_tokens: 3, output_tokens: 5 } }));
   });
   const upPort = await listen(upstream);
-  const proxy = createProxyServer(am, { proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${upPort}`, logDir: dir });
+  const proxy = createProxyServer(am, { internalApiKey: 'k', upstream: `http://127.0.0.1:${upPort}`, logDir: dir });
   const proxyPort = await listen(proxy);
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
@@ -65,7 +65,7 @@ test('reverse-proxy streams an SSE response to the log as it arrives', { timeout
     res.end();
   });
   const upPort = await listen(upstream);
-  const proxy = createProxyServer(am, { proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${upPort}`, logDir: dir });
+  const proxy = createProxyServer(am, { internalApiKey: 'k', upstream: `http://127.0.0.1:${upPort}`, logDir: dir });
   const proxyPort = await listen(proxy);
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
