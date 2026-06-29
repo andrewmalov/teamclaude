@@ -5,6 +5,28 @@ import { makeEncryptor } from './encryptor.js';
 export function createTenantManager({ db, encryptorKey, switchThreshold = 0.98, pollIntervalMs: _pollIntervalMs = 5_000 }) {
   const encryptor = makeEncryptor({ key: encryptorKey });
   const tenants = new Map();   // tenantId -> TenantContext
+  const queue = [];   // {tenantId, identity, fields}
+  let flushTimer = null;
+
+  function scheduleFlush() {
+    if (flushTimer) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      flushPendingQuota().catch(err => console.error('[TenantManager] flush failed:', err));
+    }, 1000);
+  }
+
+  async function flushPendingQuota() {
+    if (queue.length === 0) return;
+    const batch = queue.splice(0, queue.length);
+    for (const { tenantId, identity, fields } of batch) {
+      try {
+        await db.upsertQuotaState({ tenantId, ...identity, ...fields });
+      } catch (err) {
+        console.error('[TenantManager] quota upsert failed:', err);
+      }
+    }
+  }
 
   function decryptAccount(row) {
     let accessToken = null;
@@ -125,5 +147,13 @@ export function createTenantManager({ db, encryptorKey, switchThreshold = 0.98, 
     async _poll() { return _poll(); },
     async _loadTenant(tenantId) { return loadTenant(tenantId); },
     _tenants: tenants,
+
+    persistQuota(tenantId, identity, fields) {
+      if (!tenants.has(tenantId)) return;   // drop stale update for removed tenant
+      queue.push({ tenantId, identity, fields });
+      scheduleFlush();
+    },
+
+    flushPendingQuota,
   };
 }
