@@ -13,6 +13,7 @@ import { ensureCerts } from './mitm.js';
 import { Prober } from './prober.js';
 import { TUI } from './tui.js';
 import { SxManager } from './sx.js';
+import { handleServerListenError } from './listen-error.js';
 
 // ── tenant-aware helpers (Task 20) ──────────────────────────
 // Legacy single-tenant CLI commands (login/import/accounts/remove/priority/
@@ -153,84 +154,48 @@ switch (command) {
 // ── server ──────────────────────────────────────────────────
 
 async function serverCommand() {
-  const config = await loadOrCreateConfig();
-
   // --log-to <dir>
+  const { config, db, tenantManager } = await getDbAndTenantManager();
   const logTo = argValue('--log-to');
   if (logTo) config.logDir = logTo;
 
-  if (config.accounts.length === 0) {
-    console.error('No accounts configured.\n');
+  // Multi-tenant mode: the DB is the source of truth. The 'default' tenant is
+  // auto-created by getDbAndTenantManager; its in-memory AccountManager is
+  // what the proxy uses to serve requests.
+  const defaultTenant = tenantManager.get('default');
+  if (!defaultTenant || defaultTenant.accountManager.accounts.length === 0) {
+    console.error('No accounts in default tenant.\n');
     console.error('Add an account first:');
     console.error('  teamclaude import           Import from Claude Code');
     console.error('  teamclaude login            OAuth login via browser');
     console.error('  teamclaude login --api      Add an API key');
+    await db.close();
     process.exit(1);
   }
-
-  const accounts = await resolveAccounts(config);
-  if (accounts.length === 0) {
-    console.error('No valid accounts after initialization');
-    process.exit(1);
-  }
-
+  const accountManager = defaultTenant.accountManager;
+  const accounts = accountManager.accounts;
   const threshold = config.switchThreshold || 0.98;
-  const accountManager = new AccountManager(accounts, threshold);
-  // Multi-tenant mode (Task 20) wires a TenantManager here; legacy single-tenant
-  // mode leaves it null and the shutdown handler falls back to the local
-  // accountManager-based persist path.
-  const tenantManager = null;
 
-  // Restore quota observed in a previous run so a restart doesn't lose rotation
-  // state (passive — we never call the API to re-learn it). Stale windows are
-  // cleared automatically on first use by _clearExpiredQuotas.
-  const savedState = await loadState().catch(err => {
-    console.error(`[TeamClaude] Could not read saved state: ${err.message}`);
-    return null;
-  });
-  if (savedState?.quota) accountManager.restoreQuotaState(savedState.quota);
-
-  // With quota restored, pick the best account up front (highest priority /
-  // soonest-resetting weekly window) instead of defaulting to the first one.
+  // Pick the best account up front (highest priority / soonest-resetting weekly
+  // window) instead of defaulting to the first one.
   accountManager.selectActiveAccount();
 
-  // Periodically persist quota (and once more on shutdown) to the state file.
-  const persistQuotaState = () =>
-    saveState({ quota: accountManager.exportQuotaState() })
-      .catch(err => console.error(`[TeamClaude] Failed to save quota state: ${err.message}`));
-  let quotaSaveInterval = null;
+  // In multi-tenant mode, the TenantManager owns the quota-flush queue. The DB
+  // is the source of truth for credentials (no need to write refreshed OAuth
+  // tokens back to a config file). We also keep a legacy saveConfig-based
+  // path for the TUI's runtime settings (sx.org key, threshold, probe
+  // interval) — those are still config-file settings.
 
-  // Persist refreshed tokens back to config (re-read from disk to avoid clobbering
-  // accounts added externally, e.g. by `teamclaude import` while server is running)
-  accountManager.onTokenRefresh((idx, newTokens) => {
-    const account = accountManager.accounts[idx];
-    if (!account) return;
-    // Keep config.accounts in sync so TUI saveConfig doesn't clobber fresh tokens
-    if (config.accounts[idx]) {
-      config.accounts[idx].accessToken = newTokens.accessToken;
-      config.accounts[idx].refreshToken = newTokens.refreshToken;
-      config.accounts[idx].expiresAt = newTokens.expiresAt;
-    }
-    atomicConfigUpdate(diskConfig => {
-      // Pick up any new accounts from disk so index matching stays correct
-      // (only add, don't refresh credentials — we're about to write the authoritative tokens)
-      for (const diskAcct of diskConfig.accounts) {
-        const known = config.accounts.some(a => sameIdentity(a, diskAcct));
-        if (!known) {
-          config.accounts.push(diskAcct);
-          accountManager.addAccount(diskAcct);
-        }
-      }
-      // Match by UUID first, then by name — index may have shifted
-      const cfgIdx = findConfigAccount(diskConfig, account);
-      if (cfgIdx >= 0) {
-        diskConfig.accounts[cfgIdx].accessToken = newTokens.accessToken;
-        diskConfig.accounts[cfgIdx].refreshToken = newTokens.refreshToken;
-        diskConfig.accounts[cfgIdx].expiresAt = newTokens.expiresAt;
-      }
-    }).catch(err => console.error(`[TeamClaude] Failed to save refreshed token: ${err.message}`));
-  });
-  const port = config.proxy.port;
+  // Top-level config in the multi-tenant build: `config.listen` is `host:port`
+  // (legacy `config.proxy.port` is gone).
+  const listenAddr = config.listen || '127.0.0.1:3456';
+  const [host, portStr] = listenAddr.split(':');
+  const port = parseInt(portStr, 10);
+  if (!host || Number.isNaN(port)) {
+    console.error(`[TeamClaude] Invalid config.listen "${listenAddr}" (expected host:port)`);
+    await db.close();
+    process.exit(1);
+  }
   const headless = args.includes('--headless') || args.includes('--no-tui');
   const useTUI = !headless && process.stdout.isTTY && process.stdin.isTTY;
 
@@ -247,29 +212,36 @@ async function serverCommand() {
     await sx.setMode(config.sx.mode);
   }
 
-  // Re-sync accounts from disk without a restart. The TUI's 'R' key, the
-  // POST /teamclaude/reload endpoint, and the CLI notify after add/change all
-  // funnel through here. Returns the number of newly added accounts. Also picks
-  // up a changed probe interval so `teamclaude probe` applies live.
+  // Re-sync the default tenant from the DB without a restart. The TUI's 'R'
+  // key, the POST /teamclaude/reload endpoint, and the CLI notify after
+  // add/change all funnel through here. In multi-tenant mode the DB is the
+  // source of truth, so reload just re-reads tenant rows.
   const reloadAccounts = async () => {
-    const diskConfig = await loadConfig();
-    if (!diskConfig) return 0;
-    const added = await syncAccountsFromDisk(diskConfig, config, accountManager);
-    // Apply an sx.org key/mode change made on disk (e.g. via POST /teamclaude/reload).
-    const diskSxKey = diskConfig.sx?.apiKey || null;
-    const diskSxMode = diskConfig.sx?.mode || 'always';
-    if (diskSxKey !== sx.apiKey || diskSxMode !== sx.mode) {
-      config.sx = diskConfig.sx;
-      if (diskSxKey) await sx.configure(diskSxKey, diskSxMode);
-      else { sx.disable(); await sx.setMode(diskSxMode); }
-    }
-    if (prober) {
-      const ms = (diskConfig.quotaProbeSeconds || 0) * 1000;
-      if (ms !== prober.intervalMs) {
-        config.quotaProbeSeconds = diskConfig.quotaProbeSeconds || 0;
-        prober.reschedule(ms);
+    const before = tenantManager.get('default')?.accountManager.accounts.length || 0;
+    await tenantManager.reloadTenant('default');
+    const after = tenantManager.get('default')?.accountManager.accounts.length || 0;
+    const added = Math.max(0, after - before);
+    // sx.org and probe-interval changes still come from the config file (the
+    // TUI's settings screen writes there).
+    try {
+      const diskConfig = await loadConfig();
+      if (diskConfig) {
+        const diskSxKey = diskConfig.sx?.apiKey || null;
+        const diskSxMode = diskConfig.sx?.mode || 'always';
+        if (diskSxKey !== sx.apiKey || diskSxMode !== sx.mode) {
+          config.sx = diskConfig.sx;
+          if (diskSxKey) await sx.configure(diskSxKey, diskSxMode);
+          else { sx.disable(); await sx.setMode(diskSxMode); }
+        }
+        if (prober) {
+          const ms = (diskConfig.quotaProbeSeconds || 0) * 1000;
+          if (ms !== prober.intervalMs) {
+            config.quotaProbeSeconds = diskConfig.quotaProbeSeconds || 0;
+            prober.reschedule(ms);
+          }
+        }
       }
-    }
+    } catch { /* no config on disk — fine */ }
     return added;
   };
 
@@ -279,32 +251,18 @@ async function serverCommand() {
   if (useTUI) {
     tui = new TUI({
       accountManager, config, sx,
+      // Multi-tenant TUI is read-only w.r.t. accounts (the DB is source of
+      // truth; account add/remove happens via `teamclaude login`/`remove`).
+      // The TUI's settings screen still needs to persist sx.org key, threshold,
+      // and probe interval back to the on-disk config.
       saveConfig: () => atomicConfigUpdate(async diskConfig => {
-        // Write in-memory accounts as the authoritative state, preserving
-        // extra disk-only fields (e.g. importFrom) where the account still exists.
-        // Use live tokens from AccountManager (not the stale config.accounts copy).
-        diskConfig.accounts = config.accounts.map((a, i) => {
-          const am = accountManager.accounts[i];
-          const live = am ? {
-            ...a,
-            accessToken: am.credential,
-            refreshToken: am.refreshToken,
-            expiresAt: am.expiresAt,
-          } : a;
-          const diskAcct = diskConfig.accounts.find(d => sameIdentity(d, a));
-          return diskAcct ? { ...diskAcct, ...live } : live;
-        });
-        // Persist sx.org settings (set/cleared from the TUI settings screen).
         if (config.sx) diskConfig.sx = config.sx; else delete diskConfig.sx;
-        // Persist other runtime-tunable settings edited from the TUI.
         if (config.switchThreshold != null) diskConfig.switchThreshold = config.switchThreshold;
         if (config.quotaProbeSeconds != null) diskConfig.quotaProbeSeconds = config.quotaProbeSeconds;
       }),
       syncAccounts: reloadAccounts,
       onQuit: async () => {
         prober?.stop();
-        if (quotaSaveInterval) clearInterval(quotaSaveInterval);
-        await persistQuotaState();
         server.close(() => process.exit(0));
       },
     });
@@ -318,28 +276,31 @@ async function serverCommand() {
   // Expose reload to the proxy's control endpoint (works with or without TUI).
   hooks.reload = reloadAccounts;
 
-  const server = createProxyServer(accountManager, config, hooks, sx);
+  // createProxyServer duck-types its first arg: a TenantManager (has .get) is
+  // used as-is; a flat AccountManager is the legacy path. We pass the
+  // TenantManager so the proxy can route per-request by X-Tenant-Id.
+  const server = createProxyServer(tenantManager, config, hooks, sx);
   // Catch bind-time errors (e.g. EADDRINUSE) only. Once the socket is bound we
   // remove this handler so a later runtime 'error' isn't misreported as a
   // listen failure and exit the whole proxy.
   const onListenError = err => handleServerListenError(err, port);
   server.once('error', onListenError);
 
-  server.listen(port, () => {
+  server.listen(port, host, () => {
     // Bind succeeded: stop treating errors as listen failures, but keep a
     // benign runtime handler so a later 'error' is logged rather than thrown.
     server.removeListener('error', onListenError);
     server.on('error', err => console.error(`[TeamClaude] Server error: ${err.message}`));
     if (tui) {
       tui.start();
-      console.log(`Listening on port ${port} with ${accounts.length} account(s)`);
+      console.log(`Listening on ${listenAddr} with ${accounts.length} account(s)`);
     } else {
       const sep = '='.repeat(60);
       console.log('');
       console.log(sep);
       console.log('  TeamClaude Proxy');
       console.log(sep);
-      console.log(`  Port:       ${port}`);
+      console.log(`  Listen:     ${listenAddr}`);
       console.log(`  Accounts:   ${accounts.length}`);
       console.log(`  Threshold:  ${(threshold * 100).toFixed(0)}%`);
       console.log(`  Upstream:   ${config.upstream || 'https://api.anthropic.com'}`);
@@ -355,40 +316,31 @@ async function serverCommand() {
     }
   });
 
-  // Persist quota every minute; unref so it never keeps the process alive.
-  quotaSaveInterval = setInterval(persistQuotaState, 60_000);
-  quotaSaveInterval.unref?.();
-
   // Start the opt-in quota probe (no-op when quotaProbeSeconds is 0).
   prober = new Prober(accountManager, { intervalMs: (config.quotaProbeSeconds || 0) * 1000 });
   prober.start();
 
-  // Graceful shutdown: drain pending quota writes (multi-tenant queue or legacy
-  // single-account state file), stop the prober + interval, then close the
-  // server. A 10s hard timeout guards against a stuck drain so the process
-  // never hangs on SIGTERM. Registered even when the TUI is active so a signal
-  // (e.g. `kill <pid>`, container stop) tears down cleanly without depending on
-  // the TUI's own quit handler.
+  // Graceful shutdown: drain the tenantManager's queued quota writes, stop the
+  // local prober, close the DB, then close the server. A 10s hard timeout
+  // guards against a stuck drain so the process never hangs on SIGTERM.
+  // Registered even when the TUI is active so a signal (e.g. `kill <pid>`,
+  // container stop) tears down cleanly without depending on the TUI's own
+  // quit handler.
   let shuttingDown = false;
   const shutdown = async (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`\nReceived ${signal}, shutting down...`);
     try {
-      // Multi-tenant mode (Task 20+): drain queued quota writes and stop the
-      // background poll. Both calls are no-ops on a legacy accountManager.
-      if (tenantManager) {
-        tenantManager.stop();
-        await tenantManager.flushPendingQuota();
-      } else {
-        prober?.stop();
-        clearInterval(quotaSaveInterval);
-        await persistQuotaState();
-      }
+      prober?.stop();
+      await tenantManager.flushPendingQuota();
+      tenantManager.stop();
     } catch (err) {
       console.error(`[TeamClaude] Shutdown drain error: ${err.message}`);
     }
-    server.close(() => process.exit(0));
+    server.close(() => {
+      db.close().finally(() => process.exit(0));
+    });
     setTimeout(() => process.exit(1), 10_000).unref();
   };
   process.on('SIGTERM', () => shutdown('SIGTERM'));
@@ -1210,21 +1162,6 @@ function isProxyUp(port, timeout = 600) {
     socket.once('timeout', () => done(false));
     socket.once('error', () => resolve(false));
   });
-}
-
-function handleServerListenError(err, port) {
-  if (err.code === 'EADDRINUSE') {
-    console.error(`[TeamClaude] Port ${port} is already in use.`);
-    console.error('Another TeamClaude proxy may already be running.');
-    console.error('Check the existing server with: teamclaude status');
-    console.error(`Find the listener with: lsof -nP -iTCP:${port} -sTCP:LISTEN`);
-  } else if (err.code === 'EACCES') {
-    console.error(`[TeamClaude] Permission denied while listening on port ${port}.`);
-    console.error('Choose a non-privileged port in the TeamClaude config.');
-  } else {
-    console.error(`[TeamClaude] Failed to listen on port ${port}: ${err.message}`);
-  }
-  process.exit(1);
 }
 
 // ── tenant ─────────────────────────────────────────────────
