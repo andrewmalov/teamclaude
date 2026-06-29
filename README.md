@@ -313,6 +313,31 @@ TLS is established **end-to-end with `api.anthropic.com` over the tunnel**, so t
 
 > **Cost:** in **always** mode *all* Claude traffic flows through the residential proxy, which sx.org meters by bandwidth — expect real per-GB cost. **on 429 only** uses the proxy just when you're actually being throttled, so it's the cheaper way to ride out rate limits.
 
+## Multi-tenant mode
+
+teamclaude can run as a multi-tenant SaaS backend behind an existing litellm
+front door. Customers bring their own Claude Max accounts (BYO); the service
+multiplexes them per tenant.
+
+Quick start:
+
+1. Set `TEAMCLAUDE_DB_URL` (Postgres connection string), `TEAMCLAUDE_DB_ENCRYPTION_KEY` (32 bytes, base64 — `openssl rand -base64 32`), and an internal API key.
+2. `npm start` — server boots, applies schema, ready to onboard.
+3. `teamclaude tenant create acme-corp --name "Acme Corp"`
+4. `teamclaude tenant invite acme-corp` — gives you an `https://<host>/onboard?t=<token>` URL.
+5. Send URL to user; they complete OAuth; account lands in Acme's pool.
+6. Configure litellm virtual key with `X-Tenant-Id: acme-corp` header.
+
+See `docs/multitenant.md` for full setup, operator commands, environment
+variables, and limitations. Briefly:
+
+- One teamclaude instance per cluster (single point of failure in v1).
+- All admin operations via CLI; admin UI is a separate project.
+- MITM (`HTTPS_PROXY`) mode in v1 only supports single-tenant; ANTHROPIC_BASE_URL (HTTP) works in multi-tenant mode.
+
+Note: this mode requires `pg` as a runtime dependency (Postgres driver). The
+project no longer uses zero runtime dependencies.
+
 ## How It Works
 
 1. Claude Code connects to the local proxy instead of `api.anthropic.com`
