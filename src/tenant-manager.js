@@ -7,35 +7,34 @@ export function createTenantManager({ db, encryptorKey, switchThreshold = 0.98, 
   const tenants = new Map();   // tenantId -> TenantContext
 
   function decryptAccount(row) {
-    try {
-      return {
-        name: row.displayName || row.accountUuid,
-        type: row.accountType,
-        accountUuid: row.accountUuid,
-        orgUuid: row.orgUuid,
-        orgName: row.orgName,
-        priority: row.priority,
-        disabled: row.disabled,
-        accessToken: encryptor.decrypt(row.credentialEnc),
-        refreshToken: row.refreshTokenEnc ? encryptor.decrypt(row.refreshTokenEnc) : null,
-        expiresAt: row.expiresAt ? row.expiresAt.getTime() : null,
-        status: row.status,
-      };
-    } catch {
-      return {
-        name: row.displayName || row.accountUuid,
-        type: row.accountType,
-        accountUuid: row.accountUuid,
-        orgUuid: row.orgUuid,
-        orgName: row.orgName,
-        priority: row.priority,
-        disabled: row.disabled,
-        accessToken: null,
-        refreshToken: null,
-        expiresAt: null,
-        status: 'error',
-      };
+    let accessToken = null;
+    let refreshToken = null;
+    let accessOk = false;
+    let refreshOk = true;   // true if no refresh token OR refresh decrypts
+
+    try { accessToken = encryptor.decrypt(row.credentialEnc); accessOk = true; }
+    catch { /* keep null */ }
+
+    if (row.refreshTokenEnc) {
+      try { refreshToken = encryptor.decrypt(row.refreshTokenEnc); }
+      catch { refreshOk = false; }
+    } else {
+      refreshOk = true;     // null refresh is valid (api-key accounts)
     }
+
+    return {
+      name: row.displayName || row.accountUuid,
+      type: row.accountType,
+      accountUuid: row.accountUuid,
+      orgUuid: row.orgUuid,
+      orgName: row.orgName,
+      priority: row.priority,
+      disabled: row.disabled,
+      accessToken,
+      refreshToken,
+      expiresAt: row.expiresAt ? row.expiresAt.getTime() : null,
+      status: (accessOk && refreshOk) ? row.status : 'error',
+    };
   }
 
   async function loadTenant(tenantId) {
@@ -53,29 +52,24 @@ export function createTenantManager({ db, encryptorKey, switchThreshold = 0.98, 
     for (const acct of accountManager.accounts) {
       const q = quotaRows.find(qr =>
         qr.accountUuid === acct.accountUuid && (qr.orgKey || null) === orgKey(acct));
-      if (q) {
-        Object.assign(acct.quota, {
-          unified5h: q.unified5h,
-          unified7d: q.unified7d,
-          unified7dSonnet: q.unified7dSonnet,
-          unified5hReset: q.unified5hReset,
-          unified7dReset: q.unified7dReset,
-          unified7dSonnetReset: q.unified7dSonnetReset,
-          unifiedStatus: q.unifiedStatus,
-          tokensLimit: q.tokensLimit,
-          tokensRemaining: q.tokensRemaining,
-          requestsLimit: q.requestsLimit,
-          requestsRemaining: q.requestsRemaining,
-          resetsAt: q.resetsAt,
-        });
+      if (!q) continue;
+      // I1: only overwrite quota fields with non-null/non-undefined values
+      // and only those that exist on acct.quota — skip identity columns and
+      // nullable DB columns that haven't been populated yet.
+      for (const [k, v] of Object.entries(q)) {
+        if (v === null || v === undefined) continue;
+        if (k === 'tenantId' || k === 'accountUuid' || k === 'orgKey') continue;
+        if (k in acct.quota) acct.quota[k] = v;
       }
-      // If decryption failed, decryptAccount left status='error' but the
-      // AccountManager constructor hard-codes status='active'. Mark these
-      // accounts as disabled+error here so they're never selected.
-      const source = decrypted[acct.index];
-      if (source && source.status === 'error') {
-        acct.status = 'error';
-        acct.disabled = true;
+    }
+    // C3: Reconcile any decrypt-failure status that AccountManager reset to 'active'.
+    // Iterate decrypted[] directly (not via acct.index) so this doesn't rely on
+    // AccountManager preserving parallel-array indices.
+    for (let i = 0; i < decrypted.length; i++) {
+      const a = accountManager.accounts[i];
+      if (decrypted[i].status === 'error') {
+        a.status = 'error';
+        a.disabled = true;
       }
     }
 
