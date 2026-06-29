@@ -123,3 +123,55 @@ test('quota: null fields do not overwrite existing quota values', async () => {
   // consistency: it's null after a fresh load, no exception).
   assert.equal(acct2.quota.unified5h, null);
 });
+
+test('poll: picks up new tenant added in DB', async () => {
+  const { db, tm } = await setup();
+  await tm.start();
+  assert.equal(tm.get('new'), null);
+  await addAccount(db, 'new', 'u1');
+  await tm._poll();
+  assert.ok(tm.get('new'));
+});
+
+test('poll: removes tenant deleted from DB', async () => {
+  const { db, tm } = await setup();
+  await addAccount(db, 't', 'u1');
+  await tm.start();
+  assert.ok(tm.get('t'));
+  await db.deleteTenant('t');
+  await tm._poll();
+  assert.equal(tm.get('t'), null);
+});
+
+test('poll: reloads tenant whose updated_at changed', async () => {
+  const { db, tm } = await setup();
+  await addAccount(db, 't', 'u1');
+  await tm.start();
+  await new Promise(r => setTimeout(r, 5));
+  await db.upsertTenant({ id: 't', displayName: 'Renamed' });
+  await tm._poll();
+  assert.equal(tm.get('t').displayName, 'Renamed');
+});
+
+test('poll: reload picks up newly-added account', async () => {
+  const { db, tm } = await setup();
+  await addAccount(db, 't', 'u1');
+  await tm.start();
+  assert.equal(tm.get('t').accounts.length, 1);
+  await addAccount(db, 't', 'u2');
+  await tm._poll();
+  assert.equal(tm.get('t').accounts.length, 2);
+});
+
+test('poll: cleans up expired invites', async () => {
+  const { db, tm } = await setup();
+  await db.upsertTenant({ id: 't', displayName: 'T' });
+  await db.upsertInvite({
+    token: 'old', tenantId: 't', label: null, consumedAt: null, oauthState: null,
+    createdAt: new Date(Date.now() - 100_000),
+    expiresAt: new Date(Date.now() - 1_000),   // already expired
+  });
+  await tm._poll();
+  const list = await db.listInvites('t');
+  assert.equal(list.length, 0);
+});

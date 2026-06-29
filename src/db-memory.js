@@ -66,6 +66,11 @@ export function createMemoryDb() {
         updatedAt: new Date(),
       };
       accounts.set(id, row);
+      // Bump the tenant's updatedAt so TenantManager._poll() detects the change.
+      // Add 1ms to ensure it strictly exceeds any lastLoadedAt captured in the
+      // same millisecond as the upsert.
+      const t = tenants.get(acct.tenantId);
+      if (t) t.updatedAt = new Date(row.updatedAt.getTime() + 1);
       return row;
     },
     async deleteAccount(tenantId, accountId) {

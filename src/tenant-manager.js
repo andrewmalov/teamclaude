@@ -86,6 +86,30 @@ export function createTenantManager({ db, encryptorKey, switchThreshold = 0.98, 
     return ctx;
   }
 
+  function removeTenant(tenantId) {
+    const ctx = tenants.get(tenantId);
+    if (!ctx) return;
+    tenants.delete(tenantId);
+    ctx.prober?.stop?.();
+  }
+
+  async function _poll() {
+    const dbTenants = await db.listTenants();
+    const dbIds = new Set(dbTenants.map(t => t.id));
+    const memIds = new Set(tenants.keys());
+
+    for (const id of memIds) {
+      if (!dbIds.has(id)) removeTenant(id);
+    }
+    for (const t of dbTenants) {
+      const mem = tenants.get(t.id);
+      if (!mem || mem.lastLoadedAt < new Date(t.updatedAt).getTime()) {
+        await loadTenant(t.id);
+      }
+    }
+    await db.deleteExpiredInvites();
+  }
+
   return {
     async start() {
       const list = await db.listTenants();
@@ -98,7 +122,7 @@ export function createTenantManager({ db, encryptorKey, switchThreshold = 0.98, 
       accounts: c.accounts.length,
     })); },
     async reloadTenant(tenantId) { return loadTenant(tenantId); },
-    async _poll() { /* implemented in Task 7 */ },
+    async _poll() { return _poll(); },
     async _loadTenant(tenantId) { return loadTenant(tenantId); },
     _tenants: tenants,
   };
