@@ -6,6 +6,7 @@ import { ensureCerts, createConnectHandler } from './mitm.js';
 import { patchAccountUuid } from './account-uuid-rewrite.js';
 import { BodyWriter } from './request-log.js';
 import { upstreamFetch } from './upstream-fetch.js';
+import { startOnboarding } from './oauth-onboard.js';
 
 
 const HOP_BY_HOP_HEADERS = new Set([
@@ -13,11 +14,117 @@ const HOP_BY_HOP_HEADERS = new Set([
   'te', 'trailer', 'upgrade', 'proxy-authorization', 'proxy-authenticate',
 ]);
 
-export function createProxyServer(accountManager, config, hooks = {}, sx = null) {
+function authError(res, status, type, message) {
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ type: 'error', error: { type, message } }));
+}
+
+async function findInviteAcrossTenants(db, inviteToken) {
+  for (const t of await db.listTenants()) {
+    for (const inv of await db.listInvites(t.id)) {
+      if (inv.token === inviteToken) return inv;
+    }
+  }
+  return null;
+}
+
+async function handleOnboard(req, res, config) {
+  const url = new URL(req.url, 'http://x');
+  const inviteToken = url.searchParams.get('t');
+  const publicUrl = config.publicUrl || 'http://localhost:3456';
+
+  if (req.method !== 'GET') {
+    res.writeHead(405);
+    return res.end();
+  }
+  if (url.pathname === '/onboard/done') {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    return res.end('<!doctype html><meta charset=utf-8><h1>Account connected</h1><p>You can close this tab.</p>');
+  }
+  if (!inviteToken) {
+    res.writeHead(400);
+    return res.end('Missing t');
+  }
+
+  const invite = await findInviteAcrossTenants(config._db, inviteToken);
+  if (!invite) { res.writeHead(404); return res.end('Invite not found'); }
+  if (invite.expiresAt < new Date()) { res.writeHead(410); return res.end('Invite expired'); }
+
+  if (url.pathname === '/onboard') {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    return res.end(`<!doctype html><meta charset=utf-8>
+<title>Connect your Claude account</title>
+<h1>Connect your Claude account</h1>
+<p>Tenant: ${invite.tenantId}${invite.label ? ' — ' + invite.label : ''}</p>
+<p><a href="/onboard/start?t=${inviteToken}"><button>Connect Claude</button></a></p>`);
+  }
+
+  if (url.pathname === '/onboard/start') {
+    const redirectUri = `${publicUrl}/onboard/callback`;
+    try {
+      const { authUrl } = await startOnboarding(config._db, inviteToken, { redirectUri });
+      res.writeHead(302, { Location: authUrl });
+      return res.end();
+    } catch (err) {
+      console.error('[onboard] start failed:', err);
+      res.writeHead(500, { 'Content-Type': 'text/plain' });
+      return res.end(`Failed to start onboarding: ${err.message}`);
+    }
+  }
+
+  if (url.pathname === '/onboard/callback') {
+    const code = url.searchParams.get('code');
+    const state = url.searchParams.get('state');
+    if (!code || !state) {
+      res.writeHead(400);
+      return res.end('Missing code or state');
+    }
+    try {
+      const { completeOnboarding } = await import('./oauth-onboard.js');
+      const { makeEncryptor } = await import('./encryptor.js');
+      const encryptor = makeEncryptor();
+      await completeOnboarding(config._db, inviteToken, { code, state }, { encryptor });
+      res.writeHead(302, { Location: '/onboard/done' });
+      return res.end();
+    } catch (err) {
+      console.error('[onboard] callback failed:', err);
+      res.writeHead(400, { 'Content-Type': 'text/plain' });
+      return res.end(`Onboarding failed: ${err.message}`);
+    }
+  }
+
+  // /onboard/callback handled in Task 16
+  res.writeHead(404);
+  res.end('Not found');
+}
+
+/**
+ * Create the HTTP proxy server.
+ *
+ * Accepts either a TenantManager (multi-tenant mode; routes requests by
+ * X-Tenant-Id header) or a flat AccountManager (legacy single-tenant mode,
+ * preserved for existing tests and for `teamclaude run --no-mitm`). The shape
+ * is detected at runtime — a TenantManager exposes a `get(tenantId)` method
+ * that returns a tenant context with `.accountManager`.
+ *
+ * MITM (CONNECT) handling in multi-tenant mode is currently a placeholder: the
+ * CONNECT handler still receives the tenantManager and falls back to the legacy
+ * per-account path. Routing CONNECTs to the right tenant's AccountManager is
+ * deferred to a follow-up.
+ *
+ * @param {ReturnType<typeof import('./tenant-manager.js').createTenantManager>|import('./account-manager.js').AccountManager} tenantManagerOrAm
+ * @param {{internalApiKey?: string, upstream?: string, logDir?: string|null, listen?: string, publicUrl?: string, _db?: any}} config
+ */
+export function createProxyServer(tenantManagerOrAm, config, hooks = {}, sx = null) {
   const upstream = config.upstream || 'https://api.anthropic.com';
-  const proxyApiKey = config.proxy?.apiKey;
+  const internalApiKey = config.internalApiKey;
   const logDir = config.logDir || null;
   let requestCounter = 0;
+
+  // Multi-tenant when the first arg has a `get(id)` method returning a tenant
+  // context with an `.accountManager`. Otherwise treat it as a flat legacy
+  // AccountManager so existing tests / single-tenant usage keep working.
+  const isMultiTenant = typeof tenantManagerOrAm?.get === 'function';
 
   if (logDir) {
     mkdir(logDir, { recursive: true }).catch(() => {});
@@ -25,30 +132,99 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null)
 
   const requestHandler = async (req, res) => {
     try {
-      // Auth check — skip for localhost connections.
-      const clientKey = req.headers['x-api-key'];
+      // Health endpoints — no auth, always available (also serve as the
+      // minimal liveness/readiness probes for k8s/load-balancer frontends).
+      if (req.method === 'GET' && req.url === '/healthz') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('ok');
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/readyz') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('ready');
+        return;
+      }
+
+      // Resolve which AccountManager serves this request. Legacy mode =
+      // always the single one passed in. Multi-tenant mode = lookup by
+      // X-Tenant-Id (default: "default") gated by X-Internal-Key for non-local
+      // callers.
+      let accountManager;
       const remoteAddr = req.socket.remoteAddress;
       const isLocal = remoteAddr === '127.0.0.1' || remoteAddr === '::1' || remoteAddr === '::ffff:127.0.0.1';
-      if (proxyApiKey && clientKey !== proxyApiKey && !isLocal) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-          type: 'error',
-          error: { type: 'authentication_error', message: 'Invalid proxy API key' },
-        }));
-        return;
+
+      // /onboard paths are public invite-flow endpoints, guarded by an invite
+      // token (not by X-Internal-Key / X-Tenant-Id). Hand them off before the
+      // auth gate.
+      if (req.url && req.url.startsWith('/onboard')) {
+        return handleOnboard(req, res, config);
+      }
+
+      if (isMultiTenant) {
+        const tenantManager = tenantManagerOrAm;
+        if (!isLocal) {
+          if (internalApiKey && req.headers['x-internal-key'] !== internalApiKey) {
+            return authError(res, 401, 'authentication_error', 'Invalid internal key');
+          }
+          if (!req.headers['x-tenant-id']) {
+            return authError(res, 400, 'invalid_request_error', 'Missing X-Tenant-Id');
+          }
+        }
+        const tenantId = (req.headers['x-tenant-id'] || 'default').toString();
+        const tenant = tenantManager.get(tenantId);
+        if (!tenant) return authError(res, 404, 'not_found_error', 'Tenant not found');
+        if (tenant.disabled) return authError(res, 403, 'permission_error', 'Tenant disabled');
+        accountManager = tenant.accountManager;
+      } else {
+        // Legacy single-tenant path: localhost still bypasses the API-key
+        // check (for `teamclaude run --no-mitm`); otherwise x-api-key required.
+        const clientKey = req.headers['x-api-key'];
+        if (internalApiKey && clientKey !== internalApiKey && !isLocal) {
+          return authError(res, 401, 'authentication_error', 'Invalid proxy API key');
+        }
+        accountManager = tenantManagerOrAm;
       }
 
       // Status endpoint
       if (req.method === 'GET' && req.url === '/teamclaude/status') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(accountManager.getStatus(), null, 2));
+        if (isMultiTenant) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ tenants: tenantManagerOrAm.list() }, null, 2));
+        } else {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(accountManager.getStatus(), null, 2));
+        }
         return;
       }
 
       // Reload endpoint — re-sync accounts from config without a restart. This
       // is the headless equivalent of pressing 'R' in the TUI. Local control
       // only (no upstream calls); the auth gate above already applies.
-      if (req.method === 'POST' && req.url === '/teamclaude/reload') {
+      if (req.method === 'POST' && (req.url === '/teamclaude/reload' || req.url.startsWith('/teamclaude/reload?'))) {
+        if (isMultiTenant) {
+          // Per-tenant reload: ?tenant=<id>, else reload every tenant.
+          try {
+            if (req.url.includes('?')) {
+              const qs = new URL(req.url, 'http://x').searchParams;
+              const tid = qs.get('tenant');
+              if (tid) {
+                await tenantManagerOrAm.reloadTenant(tid);
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: true, tenant: tid }));
+                return;
+              }
+            }
+            for (const t of tenantManagerOrAm.list()) {
+              await tenantManagerOrAm.reloadTenant(t.id);
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, reloaded: tenantManagerOrAm.list().length }));
+          } catch (err) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: err.message }));
+          }
+          return;
+        }
         if (!hooks.reload) {
           res.writeHead(501, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: 'reload not supported' }));
@@ -122,7 +298,11 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null)
     const c = await certsPromise;
     return { key: c.leafKeyPem, cert: c.leafCertPem };
   };
-  server.on('connect', createConnectHandler({ config, accountManager, ensureLeaf, logDir, hooks, log: console.error, sx }));
+  // MITM (CONNECT) in multi-tenant mode is out of scope for v1. We pass the
+  // tenantManager as the `accountManager` placeholder so the CONNECT handler
+  // still constructs; in multi-tenant mode it will not function until the
+  // tenant-aware MITM path lands.
+  server.on('connect', createConnectHandler({ config, accountManager: tenantManagerOrAm, ensureLeaf, logDir, hooks, log: console.error, sx }));
 
   return server;
 }

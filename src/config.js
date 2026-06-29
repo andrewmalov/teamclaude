@@ -37,13 +37,12 @@ export async function saveState(state) {
 
 export function createDefaultConfig() {
   return {
-    proxy: {
-      port: 3456,
-      apiKey: 'tc-' + randomBytes(24).toString('base64url'),
-    },
+    listen: '127.0.0.1:3456',
+    internalApiKey: 'tc-internal-' + randomBytes(24).toString('base64url'),
     upstream: 'https://api.anthropic.com',
+    db: null,                          // null = use in-memory (dev). Set TEAMCLAUDE_DB_URL to enable.
     switchThreshold: 0.98,
-    accounts: [],
+    pollIntervalMs: 5000,
   };
 }
 

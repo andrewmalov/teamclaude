@@ -36,5 +36,8 @@
   },
   "devDependencies": {
     "eslint": "^9.0.0"
+  },
+  "dependencies": {
+    "pg": "^8.22.0"
   }
 }

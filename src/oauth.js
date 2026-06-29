@@ -222,14 +222,23 @@ const OAUTH_TOKEN = 'https://platform.claude.com/v1/oauth/token';
 const OAUTH_SCOPES = 'org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload';
 
 /**
+ * Generate PKCE pair + state for OAuth Authorization Code flow with PKCE.
+ * Used by both local loginOAuth and remote /onboard flow.
+ */
+export function generatePkce() {
+  const codeVerifier = randomBytes(32).toString('base64url');
+  const codeChallenge = createHash('sha256').update(codeVerifier).digest('base64url');
+  const state = randomBytes(32).toString('base64url');
+  return { codeVerifier, codeChallenge, state };
+}
+
+/**
  * Perform OAuth login via browser with PKCE flow.
  * Opens the user's browser, waits for the callback, exchanges the code for tokens.
  */
 export async function loginOAuth() {
   // Generate PKCE
-  const codeVerifier = randomBytes(32).toString('base64url');
-  const codeChallenge = createHash('sha256').update(codeVerifier).digest('base64url');
-  const state = randomBytes(32).toString('base64url');
+  const { codeVerifier, codeChallenge, state } = generatePkce();
 
   // Start local callback server on a random port
   const { port, codePromise, server } = await startCallbackServer(state);

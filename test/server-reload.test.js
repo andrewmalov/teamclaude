@@ -7,7 +7,7 @@ function listen(server) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
 }
 
-const CONFIG = { proxy: { apiKey: 'tc-test' }, upstream: 'https://api.anthropic.com' };
+const CONFIG = { internalApiKey: 'tc-test', upstream: 'https://api.anthropic.com' };
 const ACCT = [{ name: 'a', type: 'apikey', apiKey: 'k' }];
 
 test('POST /teamclaude/reload invokes hooks.reload and returns the added count', async () => {

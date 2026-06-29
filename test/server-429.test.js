@@ -24,7 +24,7 @@ async function runAgainstThrottlingUpstream(retryAfterHeader) {
     0.98,
   );
   const proxy = createProxyServer(am, {
-    proxy: { apiKey: 'k' },
+    internalApiKey: 'k',
     upstream: `http://127.0.0.1:${upstreamPort}`,
   });
   const proxyPort = await listen(proxy);
@@ -89,7 +89,7 @@ test('stale over-threshold quota is re-probed, not refused forever', async () =>
   ]);
 
   const proxy = createProxyServer(am, {
-    proxy: { apiKey: 'k' },
+    internalApiKey: 'k',
     upstream: `http://127.0.0.1:${upstreamPort}`,
   });
   const proxyPort = await listen(proxy);

@@ -6,13 +6,72 @@ import net from 'node:net';
 import { loadOrCreateConfig, loadConfig, saveConfig, atomicConfigUpdate, getConfigPath, loadState, saveState } from './config.js';
 import { AccountManager } from './account-manager.js';
 import { createProxyServer } from './server.js';
-import { importCredentials, loginOAuth, fetchProfile, refreshAccessToken, isTokenExpiringSoon } from './oauth.js';
-import { sameIdentity, orgKey, matchAccounts } from './identity.js';
+import { importCredentials, loginOAuth, fetchProfile } from './oauth.js';
+import { sameIdentity, matchAccounts } from './identity.js';
 import * as alias from './alias.js';
 import { ensureCerts } from './mitm.js';
 import { Prober } from './prober.js';
 import { TUI } from './tui.js';
 import { SxManager } from './sx.js';
+import { handleServerListenError } from './listen-error.js';
+
+// ── tenant-aware helpers (Task 20) ──────────────────────────
+// Legacy single-tenant CLI commands (login/import/accounts/remove/priority/
+// enable/disable) are rewritten to operate on the 'default' tenant backed by
+// the same TenantManager + DB the server uses. The 'default' tenant is
+// auto-created on first use so existing single-tenant setups migrate
+// transparently.
+
+async function getDbAndTenantManager() {
+  const config = await loadOrCreateConfig();
+  const { createPostgresDb } = await import('./db-postgres.js');
+  const { createMemoryDb } = await import('./db-memory.js');
+  const { createTenantManager } = await import('./tenant-manager.js');
+  const { makeEncryptor } = await import('./encryptor.js');
+
+  const dbUrl = config.db?.url || process.env.TEAMCLAUDE_DB_URL;
+  const adapter = process.env.TEAMCLAUDE_DB_ADAPTER || (dbUrl ? 'postgres' : 'memory');
+  const db = adapter === 'postgres'
+    ? createPostgresDb({ url: dbUrl, schema: config.db?.schema || 'teamclaude' })
+    : createMemoryDb();
+  await db.init();
+
+  let encryptorKey = process.env.TEAMCLAUDE_DB_ENCRYPTION_KEY;
+  // Dev fallback: derive an encryption key from the internal API key. Real
+  // deployments must set TEAMCLAUDE_DB_ENCRYPTION_KEY explicitly — this is a
+  // bootstrap convenience so a fresh `teamclaude login` works without first
+  // exporting an env var.
+  if (!encryptorKey) encryptorKey = config.internalApiKey;
+  if (!encryptorKey) {
+    throw new Error('TEAMCLAUDE_DB_ENCRYPTION_KEY is required (or set internalApiKey in config)');
+  }
+  const encryptor = makeEncryptor({ key: encryptorKey });
+
+  const tenantManager = createTenantManager({
+    db, encryptorKey, switchThreshold: config.switchThreshold || 0.98,
+  });
+  await tenantManager.start();
+
+  // Ensure 'default' tenant exists, then reload so the in-memory cache matches
+  // what we just persisted. reloadTenant is idempotent for existing tenants.
+  if (!await db.getTenant('default')) {
+    await db.upsertTenant({ id: 'default', displayName: 'Default' });
+  }
+  await tenantManager.reloadTenant('default');
+
+  return { config, db, tenantManager, encryptor, adapter };
+}
+
+// Find an in-memory account in the 'default' tenant by accountUuid, display
+// name, or positional id `acc-<index>`. Returns null if no match.
+function findDefaultAccount(tenantManager, identifier) {
+  const ctx = tenantManager.get('default');
+  if (!ctx) return null;
+  return ctx.accountManager.accounts.find(a =>
+    a.accountUuid === identifier ||
+    a.name === identifier ||
+    `acc-${a.index}` === identifier) || null;
+}
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -72,6 +131,10 @@ switch (command) {
     await probeCommand();
     process.exit(0);
     break;
+  case 'tenant':
+    await tenantCommand(args.slice(1));
+    process.exit(0);
+    break;
   case 'help':
   case '--help':
   case '-h':
@@ -91,80 +154,48 @@ switch (command) {
 // ── server ──────────────────────────────────────────────────
 
 async function serverCommand() {
-  const config = await loadOrCreateConfig();
-
   // --log-to <dir>
+  const { config, db, tenantManager } = await getDbAndTenantManager();
   const logTo = argValue('--log-to');
   if (logTo) config.logDir = logTo;
 
-  if (config.accounts.length === 0) {
-    console.error('No accounts configured.\n');
+  // Multi-tenant mode: the DB is the source of truth. The 'default' tenant is
+  // auto-created by getDbAndTenantManager; its in-memory AccountManager is
+  // what the proxy uses to serve requests.
+  const defaultTenant = tenantManager.get('default');
+  if (!defaultTenant || defaultTenant.accountManager.accounts.length === 0) {
+    console.error('No accounts in default tenant.\n');
     console.error('Add an account first:');
     console.error('  teamclaude import           Import from Claude Code');
     console.error('  teamclaude login            OAuth login via browser');
     console.error('  teamclaude login --api      Add an API key');
+    await db.close();
     process.exit(1);
   }
-
-  const accounts = await resolveAccounts(config);
-  if (accounts.length === 0) {
-    console.error('No valid accounts after initialization');
-    process.exit(1);
-  }
-
+  const accountManager = defaultTenant.accountManager;
+  const accounts = accountManager.accounts;
   const threshold = config.switchThreshold || 0.98;
-  const accountManager = new AccountManager(accounts, threshold);
 
-  // Restore quota observed in a previous run so a restart doesn't lose rotation
-  // state (passive — we never call the API to re-learn it). Stale windows are
-  // cleared automatically on first use by _clearExpiredQuotas.
-  const savedState = await loadState().catch(err => {
-    console.error(`[TeamClaude] Could not read saved state: ${err.message}`);
-    return null;
-  });
-  if (savedState?.quota) accountManager.restoreQuotaState(savedState.quota);
-
-  // With quota restored, pick the best account up front (highest priority /
-  // soonest-resetting weekly window) instead of defaulting to the first one.
+  // Pick the best account up front (highest priority / soonest-resetting weekly
+  // window) instead of defaulting to the first one.
   accountManager.selectActiveAccount();
 
-  // Periodically persist quota (and once more on shutdown) to the state file.
-  const persistQuotaState = () =>
-    saveState({ quota: accountManager.exportQuotaState() })
-      .catch(err => console.error(`[TeamClaude] Failed to save quota state: ${err.message}`));
-  let quotaSaveInterval = null;
+  // In multi-tenant mode, the TenantManager owns the quota-flush queue. The DB
+  // is the source of truth for credentials (no need to write refreshed OAuth
+  // tokens back to a config file). We also keep a legacy saveConfig-based
+  // path for the TUI's runtime settings (sx.org key, threshold, probe
+  // interval) — those are still config-file settings.
 
-  // Persist refreshed tokens back to config (re-read from disk to avoid clobbering
-  // accounts added externally, e.g. by `teamclaude import` while server is running)
-  accountManager.onTokenRefresh((idx, newTokens) => {
-    const account = accountManager.accounts[idx];
-    if (!account) return;
-    // Keep config.accounts in sync so TUI saveConfig doesn't clobber fresh tokens
-    if (config.accounts[idx]) {
-      config.accounts[idx].accessToken = newTokens.accessToken;
-      config.accounts[idx].refreshToken = newTokens.refreshToken;
-      config.accounts[idx].expiresAt = newTokens.expiresAt;
-    }
-    atomicConfigUpdate(diskConfig => {
-      // Pick up any new accounts from disk so index matching stays correct
-      // (only add, don't refresh credentials — we're about to write the authoritative tokens)
-      for (const diskAcct of diskConfig.accounts) {
-        const known = config.accounts.some(a => sameIdentity(a, diskAcct));
-        if (!known) {
-          config.accounts.push(diskAcct);
-          accountManager.addAccount(diskAcct);
-        }
-      }
-      // Match by UUID first, then by name — index may have shifted
-      const cfgIdx = findConfigAccount(diskConfig, account);
-      if (cfgIdx >= 0) {
-        diskConfig.accounts[cfgIdx].accessToken = newTokens.accessToken;
-        diskConfig.accounts[cfgIdx].refreshToken = newTokens.refreshToken;
-        diskConfig.accounts[cfgIdx].expiresAt = newTokens.expiresAt;
-      }
-    }).catch(err => console.error(`[TeamClaude] Failed to save refreshed token: ${err.message}`));
-  });
-  const port = config.proxy.port;
+  // Top-level config in the multi-tenant build: `config.listen` is `host:port`
+  // (legacy `config.proxy.port` is gone).
+  const listenAddr = config.listen || '127.0.0.1:3456';
+  const [host, portStr] = listenAddr.split(':');
+  const port = parseInt(portStr, 10);
+  if (!host || Number.isNaN(port)) {
+    console.error(`[TeamClaude] Invalid config.listen "${listenAddr}" (expected host:port)`);
+    await db.close();
+    process.exit(1);
+  }
   const headless = args.includes('--headless') || args.includes('--no-tui');
   const useTUI = !headless && process.stdout.isTTY && process.stdin.isTTY;
 
@@ -181,29 +212,36 @@ async function serverCommand() {
     await sx.setMode(config.sx.mode);
   }
 
-  // Re-sync accounts from disk without a restart. The TUI's 'R' key, the
-  // POST /teamclaude/reload endpoint, and the CLI notify after add/change all
-  // funnel through here. Returns the number of newly added accounts. Also picks
-  // up a changed probe interval so `teamclaude probe` applies live.
+  // Re-sync the default tenant from the DB without a restart. The TUI's 'R'
+  // key, the POST /teamclaude/reload endpoint, and the CLI notify after
+  // add/change all funnel through here. In multi-tenant mode the DB is the
+  // source of truth, so reload just re-reads tenant rows.
   const reloadAccounts = async () => {
-    const diskConfig = await loadConfig();
-    if (!diskConfig) return 0;
-    const added = await syncAccountsFromDisk(diskConfig, config, accountManager);
-    // Apply an sx.org key/mode change made on disk (e.g. via POST /teamclaude/reload).
-    const diskSxKey = diskConfig.sx?.apiKey || null;
-    const diskSxMode = diskConfig.sx?.mode || 'always';
-    if (diskSxKey !== sx.apiKey || diskSxMode !== sx.mode) {
-      config.sx = diskConfig.sx;
-      if (diskSxKey) await sx.configure(diskSxKey, diskSxMode);
-      else { sx.disable(); await sx.setMode(diskSxMode); }
-    }
-    if (prober) {
-      const ms = (diskConfig.quotaProbeSeconds || 0) * 1000;
-      if (ms !== prober.intervalMs) {
-        config.quotaProbeSeconds = diskConfig.quotaProbeSeconds || 0;
-        prober.reschedule(ms);
+    const before = tenantManager.get('default')?.accountManager.accounts.length || 0;
+    await tenantManager.reloadTenant('default');
+    const after = tenantManager.get('default')?.accountManager.accounts.length || 0;
+    const added = Math.max(0, after - before);
+    // sx.org and probe-interval changes still come from the config file (the
+    // TUI's settings screen writes there).
+    try {
+      const diskConfig = await loadConfig();
+      if (diskConfig) {
+        const diskSxKey = diskConfig.sx?.apiKey || null;
+        const diskSxMode = diskConfig.sx?.mode || 'always';
+        if (diskSxKey !== sx.apiKey || diskSxMode !== sx.mode) {
+          config.sx = diskConfig.sx;
+          if (diskSxKey) await sx.configure(diskSxKey, diskSxMode);
+          else { sx.disable(); await sx.setMode(diskSxMode); }
+        }
+        if (prober) {
+          const ms = (diskConfig.quotaProbeSeconds || 0) * 1000;
+          if (ms !== prober.intervalMs) {
+            config.quotaProbeSeconds = diskConfig.quotaProbeSeconds || 0;
+            prober.reschedule(ms);
+          }
+        }
       }
-    }
+    } catch { /* no config on disk — fine */ }
     return added;
   };
 
@@ -213,32 +251,18 @@ async function serverCommand() {
   if (useTUI) {
     tui = new TUI({
       accountManager, config, sx,
+      // Multi-tenant TUI is read-only w.r.t. accounts (the DB is source of
+      // truth; account add/remove happens via `teamclaude login`/`remove`).
+      // The TUI's settings screen still needs to persist sx.org key, threshold,
+      // and probe interval back to the on-disk config.
       saveConfig: () => atomicConfigUpdate(async diskConfig => {
-        // Write in-memory accounts as the authoritative state, preserving
-        // extra disk-only fields (e.g. importFrom) where the account still exists.
-        // Use live tokens from AccountManager (not the stale config.accounts copy).
-        diskConfig.accounts = config.accounts.map((a, i) => {
-          const am = accountManager.accounts[i];
-          const live = am ? {
-            ...a,
-            accessToken: am.credential,
-            refreshToken: am.refreshToken,
-            expiresAt: am.expiresAt,
-          } : a;
-          const diskAcct = diskConfig.accounts.find(d => sameIdentity(d, a));
-          return diskAcct ? { ...diskAcct, ...live } : live;
-        });
-        // Persist sx.org settings (set/cleared from the TUI settings screen).
         if (config.sx) diskConfig.sx = config.sx; else delete diskConfig.sx;
-        // Persist other runtime-tunable settings edited from the TUI.
         if (config.switchThreshold != null) diskConfig.switchThreshold = config.switchThreshold;
         if (config.quotaProbeSeconds != null) diskConfig.quotaProbeSeconds = config.quotaProbeSeconds;
       }),
       syncAccounts: reloadAccounts,
       onQuit: async () => {
         prober?.stop();
-        if (quotaSaveInterval) clearInterval(quotaSaveInterval);
-        await persistQuotaState();
         server.close(() => process.exit(0));
       },
     });
@@ -252,28 +276,31 @@ async function serverCommand() {
   // Expose reload to the proxy's control endpoint (works with or without TUI).
   hooks.reload = reloadAccounts;
 
-  const server = createProxyServer(accountManager, config, hooks, sx);
+  // createProxyServer duck-types its first arg: a TenantManager (has .get) is
+  // used as-is; a flat AccountManager is the legacy path. We pass the
+  // TenantManager so the proxy can route per-request by X-Tenant-Id.
+  const server = createProxyServer(tenantManager, config, hooks, sx);
   // Catch bind-time errors (e.g. EADDRINUSE) only. Once the socket is bound we
   // remove this handler so a later runtime 'error' isn't misreported as a
   // listen failure and exit the whole proxy.
   const onListenError = err => handleServerListenError(err, port);
   server.once('error', onListenError);
 
-  server.listen(port, () => {
+  server.listen(port, host, () => {
     // Bind succeeded: stop treating errors as listen failures, but keep a
     // benign runtime handler so a later 'error' is logged rather than thrown.
     server.removeListener('error', onListenError);
     server.on('error', err => console.error(`[TeamClaude] Server error: ${err.message}`));
     if (tui) {
       tui.start();
-      console.log(`Listening on port ${port} with ${accounts.length} account(s)`);
+      console.log(`Listening on ${listenAddr} with ${accounts.length} account(s)`);
     } else {
       const sep = '='.repeat(60);
       console.log('');
       console.log(sep);
       console.log('  TeamClaude Proxy');
       console.log(sep);
-      console.log(`  Port:       ${port}`);
+      console.log(`  Listen:     ${listenAddr}`);
       console.log(`  Accounts:   ${accounts.length}`);
       console.log(`  Threshold:  ${(threshold * 100).toFixed(0)}%`);
       console.log(`  Upstream:   ${config.upstream || 'https://api.anthropic.com'}`);
@@ -289,32 +316,40 @@ async function serverCommand() {
     }
   });
 
-  // Persist quota every minute; unref so it never keeps the process alive.
-  quotaSaveInterval = setInterval(persistQuotaState, 60_000);
-  quotaSaveInterval.unref?.();
-
   // Start the opt-in quota probe (no-op when quotaProbeSeconds is 0).
   prober = new Prober(accountManager, { intervalMs: (config.quotaProbeSeconds || 0) * 1000 });
   prober.start();
 
-  if (!tui) {
-    const shutdown = async () => {
-      console.log('\n[TeamClaude] Shutting down...');
+  // Graceful shutdown: drain the tenantManager's queued quota writes, stop the
+  // local prober, close the DB, then close the server. A 10s hard timeout
+  // guards against a stuck drain so the process never hangs on SIGTERM.
+  // Registered even when the TUI is active so a signal (e.g. `kill <pid>`,
+  // container stop) tears down cleanly without depending on the TUI's own
+  // quit handler.
+  let shuttingDown = false;
+  const shutdown = async (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`\nReceived ${signal}, shutting down...`);
+    try {
       prober?.stop();
-      clearInterval(quotaSaveInterval);
-      await persistQuotaState();
-      server.close(() => process.exit(0));
-    };
-    process.on('SIGINT', shutdown);
-    process.on('SIGTERM', shutdown);
-  }
+      await tenantManager.flushPendingQuota();
+      tenantManager.stop();
+    } catch (err) {
+      console.error(`[TeamClaude] Shutdown drain error: ${err.message}`);
+    }
+    server.close(() => {
+      db.close().finally(() => process.exit(0));
+    });
+    setTimeout(() => process.exit(1), 10_000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 // ── import ──────────────────────────────────────────────────
 
 async function importCommand() {
-  const config = await loadOrCreateConfig();
-
   let name = argValue('--name');
   const jsonStr = argValue('--json');
 
@@ -348,12 +383,56 @@ async function importCommand() {
     }
   }
 
-  await upsertOAuthAccount(config, name, creds, 'import');
+  // Fetch profile to recover accountUuid/org/email and auto-name.
+  const profile = await fetchProfile(creds.accessToken);
+  const profileOk = profile && !profile.error;
+  if (!profileOk) {
+    console.error(`Warning: could not fetch account profile — ${profile?.error || 'no token'}`);
+  }
+
+  if (!name && profile?.email) {
+    name = profile.email;
+    const tier = profile.hasClaudeMax ? 'Max' : profile.hasClaudePro ? 'Pro' : null;
+    if (tier) console.log(`Detected Claude ${tier} account: ${profile.email}`);
+  }
+
+  const accountUuid = profile?.accountUuid;
+  if (!accountUuid) {
+    console.error('Could not determine account UUID from profile; import aborted.');
+    process.exit(1);
+  }
+
+  const { db, encryptor } = await getDbAndTenantManager();
+  try {
+    await db.upsertAccount({
+      tenantId: 'default',
+      accountUuid,
+      orgUuid: profile?.orgUuid || null,
+      orgName: profile?.orgName || null,
+      displayName: name || accountUuid,
+      accountType: 'oauth',
+      credentialEnc: encryptor.encrypt(creds.accessToken),
+      refreshTokenEnc: encryptor.encrypt(creds.refreshToken || ''),
+      expiresAt: creds.expiresAt ? new Date(creds.expiresAt) : new Date(Date.now() + 3600_000),
+    });
+    console.log(`Imported account ${name || accountUuid} to tenant 'default'`);
+  } finally {
+    await db.close();
+  }
 }
 
 // ── login ───────────────────────────────────────────────────
 
 async function loginCommand() {
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log('Usage: teamclaude login [--oauth|--api] [--name NAME]');
+    console.log('Adds an account to the "default" tenant (DB-backed).');
+    console.log('  --oauth         Force OAuth (subscription) login');
+    console.log('  --api           Force API key entry');
+    console.log('  --name NAME     Display name (defaults to email or "api-N")');
+    return;
+  }
+
   if (args.includes('--api')) {
     await loginApiCommand();
     return;
@@ -388,7 +467,6 @@ async function loginCommand() {
 }
 
 async function loginApiCommand() {
-  const config = await loadOrCreateConfig();
   let name = argValue('--name');
 
   const rl = createInterface({ input: process.stdin, output: process.stderr });
@@ -400,19 +478,34 @@ async function loginApiCommand() {
     process.exit(1);
   }
 
-  if (!name) {
-    const n = config.accounts.filter(a => a.name.startsWith('api-')).length + 1;
-    name = `api-${n}`;
+  const { db, encryptor } = await getDbAndTenantManager();
+  try {
+    if (!name) {
+      const existing = await db.listAccounts('default');
+      const n = existing.filter(a => a.displayName?.startsWith?.('api-')).length + 1;
+      name = `api-${n}`;
+    }
+    // API keys don't have a remote accountUuid — synthesize a stable id so
+    // identity columns (account_uuid) stay non-null for DB indexing.
+    const accountUuid = `api-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    await db.upsertAccount({
+      tenantId: 'default',
+      accountUuid,
+      orgUuid: null,
+      orgName: null,
+      displayName: name,
+      accountType: 'api-key',
+      credentialEnc: encryptor.encrypt(apiKey.trim()),
+      refreshTokenEnc: null,
+      expiresAt: null,
+    });
+    console.log(`Added API key account "${name}" to tenant 'default'`);
+  } finally {
+    await db.close();
   }
-
-  config.accounts.push({ name, type: 'apikey', apiKey: apiKey.trim() });
-  await saveConfig(config);
-  console.log(`Added API key account "${name}"`);
-  console.log(`Saved to ${getConfigPath()}`);
 }
 
 async function loginOAuthCommand() {
-  const config = await loadOrCreateConfig();
   let name = argValue('--name');
 
   console.log('Starting OAuth login...');
@@ -428,7 +521,45 @@ async function loginOAuthCommand() {
     process.exit(1);
   }
 
-  await upsertOAuthAccount(config, name, creds, 'login');
+  // Fetch profile to recover accountUuid/org/email; loginOAuth alone does not
+  // return identity fields.
+  const profile = await fetchProfile(creds.accessToken);
+  const profileOk = profile && !profile.error;
+  if (!profileOk) {
+    console.error(`Warning: could not fetch account profile — ${profile?.error || 'no token'}`);
+  }
+
+  // Auto-name from email if user did not pass --name.
+  if (!name && profile?.email) {
+    name = profile.email;
+    const tier = profile.hasClaudeMax ? 'Max' : profile.hasClaudePro ? 'Pro' : null;
+    if (tier) console.log(`Detected Claude ${tier} account: ${profile.email}`);
+  }
+  const accountUuid = profile?.accountUuid;
+  if (!accountUuid) {
+    console.error('Could not determine account UUID from profile; login aborted.');
+    process.exit(1);
+  }
+
+  const { db, encryptor } = await getDbAndTenantManager();
+  try {
+    // Upsert on (tenantId, accountUuid, orgUuid, orgName) — same person in a
+    // different org is a distinct row.
+    await db.upsertAccount({
+      tenantId: 'default',
+      accountUuid,
+      orgUuid: profile?.orgUuid || null,
+      orgName: profile?.orgName || null,
+      displayName: name || accountUuid,
+      accountType: 'oauth',
+      credentialEnc: encryptor.encrypt(creds.accessToken),
+      refreshTokenEnc: encryptor.encrypt(creds.refreshToken),
+      expiresAt: creds.expiresAt ? new Date(creds.expiresAt) : new Date(Date.now() + 3600_000),
+    });
+    console.log(`Account saved to tenant 'default' (${name || accountUuid})`);
+  } finally {
+    await db.close();
+  }
 }
 
 // ── env ─────────────────────────────────────────────────────
@@ -549,111 +680,20 @@ async function statusCommand() {
 // ── accounts ────────────────────────────────────────────────
 
 async function accountsCommand() {
-  const config = await loadOrCreateConfig();
-  const verbose = args.includes('-v') || args.includes('--verbose');
-
-  if (config.accounts.length === 0) {
-    console.log('No accounts configured.');
-    console.log('Add one with: teamclaude import, teamclaude login, or teamclaude login --api');
-    return;
-  }
-
-  // Refresh expired tokens before fetching profiles
-  let configDirty = false;
-  await Promise.all(config.accounts.map(async (a) => {
-    if (a.type !== 'oauth' || !a.refreshToken) return;
-    if (!isTokenExpiringSoon(a.expiresAt)) return;
-    try {
-      const newTokens = await refreshAccessToken(a.refreshToken);
-      a.accessToken = newTokens.accessToken;
-      a.refreshToken = newTokens.refreshToken;
-      a.expiresAt = newTokens.expiresAt;
-      configDirty = true;
-    } catch {
-      // refresh failed — fetchProfile will report the specific error
+  const { tenantManager, db } = await getDbAndTenantManager();
+  try {
+    const ctx = tenantManager.get('default');
+    if (!ctx || ctx.accountManager.accounts.length === 0) {
+      console.log('No accounts in default tenant.');
+      console.log('Add one with: teamclaude import, teamclaude login, or teamclaude login --api');
+      return;
     }
-  }));
-  if (configDirty) await saveConfig(config);
-
-  // Fetch profiles in parallel for all OAuth accounts
-  const profiles = await Promise.all(
-    config.accounts.map(a =>
-      a.type === 'oauth' && a.accessToken ? fetchProfile(a.accessToken) : null
-    )
-  );
-
-  // Backfill account+org identity from profiles, then deduplicate by
-  // (accountUuid, org): the same person in a different org is a distinct
-  // account, not a duplicate. Keep the last (most recently added) entry.
-  const seen = new Map();
-  let removed = 0;
-  let touched = false;
-  for (let i = config.accounts.length - 1; i >= 0; i--) {
-    const a = config.accounts[i];
-    const p = profiles[i];
-    if (p && !p.error) {
-      if (p.accountUuid && a.accountUuid !== p.accountUuid) { a.accountUuid = p.accountUuid; touched = true; }
-      if (p.orgUuid && a.orgUuid !== p.orgUuid) { a.orgUuid = p.orgUuid; touched = true; }
-      if (p.orgName && a.orgName !== p.orgName) { a.orgName = p.orgName; touched = true; }
+    for (const acct of ctx.accountManager.accounts) {
+      const status = acct.disabled ? '✗' : (acct.status === 'error' ? '!' : '✓');
+      console.log(`${status}  ${acct.name || acct.accountUuid}\t${acct.status}\tpriority=${acct.priority}`);
     }
-    const uuid = a.accountUuid;
-    if (!uuid) continue;
-    const key = `${uuid}::${orgKey(a) || ''}`;
-    if (seen.has(key)) {
-      config.accounts.splice(i, 1);
-      profiles.splice(i, 1);
-      removed++;
-      touched = true;
-    } else {
-      seen.set(key, i);
-    }
-  }
-
-  // Name accounts from their email: plain when the person has a single org,
-  // "email (Org)" when the same person spans multiple orgs. Names must stay
-  // unique — they are the user-facing key for remove/api/selection.
-  const orgCount = new Map();
-  for (const a of config.accounts) {
-    if (a.accountUuid) orgCount.set(a.accountUuid, (orgCount.get(a.accountUuid) || 0) + 1);
-  }
-  for (const [i, a] of config.accounts.entries()) {
-    const p = profiles[i];
-    const email = (p && !p.error && p.email) ? p.email : null;
-    if (!email) continue;
-    const newName = orgCount.get(a.accountUuid) > 1 ? `${email} (${orgLabel(a)})` : email;
-    if (a.name !== newName) { a.name = newName; touched = true; }
-  }
-
-  if (touched) await saveConfig(config);
-  if (removed > 0) console.log(`Removed ${removed} duplicate account(s)\n`);
-
-  for (const [i, a] of config.accounts.entries()) {
-    const p = profiles[i];
-
-    if (a.type === 'apikey') {
-      console.log(`  [${i + 1}] ${a.name} (apikey)  ${a.apiKey?.slice(0, 15)}...`);
-      continue;
-    }
-
-    // OAuth account
-    const hasProfile = p && !p.error;
-    const tier = hasProfile ? (p.hasClaudeMax ? 'Max' : p.hasClaudePro ? 'Pro' : 'subscription') : null;
-    const status = hasProfile ? `Claude ${tier}` : `unknown (${p?.error || 'no token'})`;
-    const src = a.source ? `, ${a.source}` : '';
-    console.log(`  [${i + 1}] ${a.name} (${status}${src})`);
-    if (hasProfile && p.email && p.email !== a.name) console.log(`       Email: ${p.email}`);
-    if (hasProfile && p.orgName) console.log(`       Org:   ${p.orgName}`);
-    if (verbose && a.expiresAt) {
-      const remaining = a.expiresAt - Date.now();
-      if (remaining <= 0) {
-        console.log(`       Token: expired`);
-      } else {
-        const mins = Math.floor(remaining / 60000);
-        const hrs = Math.floor(mins / 60);
-        const expiry = hrs > 0 ? `${hrs}h ${mins % 60}m` : `${mins}m`;
-        console.log(`       Token: expires in ${expiry}`);
-      }
-    }
+  } finally {
+    await db.close();
   }
 }
 
@@ -788,92 +828,125 @@ function resolveAccount(accounts, query, orgFilter) {
 }
 
 async function removeCommand() {
-  const config = await loadOrCreateConfig();
-  const name = args[1];
+  const identifier = args[1];
 
-  if (!name) {
-    console.error('Usage: teamclaude remove <account-name|email> [--org <name|uuid>]');
+  if (!identifier) {
+    console.error('Usage: teamclaude remove <account-name|accountUuid>');
     process.exit(1);
   }
 
-  const account = resolveAccount(config.accounts, name, argValue('--org'));
-  if (!account) {
-    console.error(`Account "${name}" not found`);
-    process.exit(1);
+  const { tenantManager, db } = await getDbAndTenantManager();
+  try {
+    const acct = findDefaultAccount(tenantManager, identifier);
+    if (!acct) {
+      console.error(`Account "${identifier}" not found in default tenant`);
+      process.exit(1);
+    }
+    // Look up the DB row by account+org identity (the AccountManager strips
+    // _rowId during construction, so we re-resolve from the DB).
+    const rows = await db.listAccounts('default');
+    const row = rows.find(r => r.accountUuid === acct.accountUuid &&
+      (r.orgUuid || '') === (acct.orgUuid || '') &&
+      (r.orgName || '') === (acct.orgName || ''));
+    if (!row) {
+      console.error(`DB row for "${identifier}" not found`);
+      process.exit(1);
+    }
+    await db.deleteAccount('default', row.id);
+    await tenantManager.reloadTenant('default');
+    console.log(`Removed "${identifier}"`);
+  } finally {
+    await db.close();
   }
-
-  config.accounts.splice(config.accounts.indexOf(account), 1);
-  await saveConfig(config);
-  console.log(`Removed account "${account.name}"`);
 }
 
 // ── priority ────────────────────────────────────────────────
 
 async function priorityCommand() {
-  const config = await loadOrCreateConfig();
-  const name = args[1];
+  const identifier = args[1];
 
-  if (!name) {
-    console.error('Usage: teamclaude priority <account-name|email> <n> [--org <name|uuid>]');
-    console.error('       teamclaude priority <account-name|email> --first | --last');
+  if (!identifier) {
+    console.error('Usage: teamclaude priority <account-name|accountUuid> <n>');
+    console.error('       teamclaude priority <account-name|accountUuid> --first | --last');
     console.error('Lower priority is preferred for rotation (default 0).');
     process.exit(1);
   }
 
-  const account = resolveAccount(config.accounts, name, argValue('--org'));
-  if (!account) {
-    console.error(`Account "${name}" not found`);
-    process.exit(1);
-  }
-
-  const priorities = config.accounts.map(a => a.priority || 0);
-  let priority;
-  if (args.includes('--first')) {
-    priority = Math.min(0, ...priorities) - 1;
-  } else if (args.includes('--last')) {
-    priority = Math.max(0, ...priorities) + 1;
-  } else {
-    // Accept the integer in any position (e.g. after --org) — first int-looking token.
-    const numTok = args.slice(2).find(t => /^-?\d+$/.test(t));
-    priority = numTok != null ? parseInt(numTok, 10) : NaN;
-    if (Number.isNaN(priority)) {
-      console.error('Provide an integer priority, or --first / --last.');
+  const { tenantManager, db } = await getDbAndTenantManager();
+  try {
+    const acct = findDefaultAccount(tenantManager, identifier);
+    if (!acct) {
+      console.error(`Account "${identifier}" not found in default tenant`);
       process.exit(1);
     }
-  }
 
-  account.priority = priority;
-  await saveConfig(config);
-  console.log(`Set priority of "${account.name}" to ${priority} (lower = preferred)`);
-  await notifyRunningServer(config);
+    // Resolve the new priority value (integer, --first, or --last).
+    const accounts = await db.listAccounts('default');
+    const priorities = accounts.map(a => a.priority || 0);
+    let priority;
+    if (args.includes('--first')) {
+      priority = Math.min(0, ...priorities) - 1;
+    } else if (args.includes('--last')) {
+      priority = Math.max(0, ...priorities) + 1;
+    } else {
+      const numTok = args.slice(2).find(t => /^-?\d+$/.test(t));
+      priority = numTok != null ? parseInt(numTok, 10) : NaN;
+      if (Number.isNaN(priority)) {
+        console.error('Provide an integer priority, or --first / --last.');
+        process.exit(1);
+      }
+    }
+
+    // Update by spreading the row plus the new priority — upsertAccount matches
+    // on (tenantId, accountUuid, orgUuid, orgName), so passing the row back
+    // with `id` preserved updates in place.
+    const row = accounts.find(r => r.accountUuid === acct.accountUuid &&
+      (r.orgUuid || '') === (acct.orgUuid || '') &&
+      (r.orgName || '') === (acct.orgName || ''));
+    if (!row) {
+      console.error(`DB row for "${identifier}" not found`);
+      process.exit(1);
+    }
+    await db.upsertAccount({ ...row, priority });
+    await tenantManager.reloadTenant('default');
+    console.log(`Set priority of "${identifier}" to ${priority} (lower = preferred)`);
+  } finally {
+    await db.close();
+  }
 }
 
 // ── enable / disable ────────────────────────────────────────
 
 async function setDisabledCommand(disabled) {
-  const config = await loadOrCreateConfig();
-  const name = args[1];
+  const identifier = args[1];
   const verb = disabled ? 'disable' : 'enable';
 
-  if (!name) {
-    console.error(`Usage: teamclaude ${verb} <account-name|email> [--org <name|uuid>]`);
+  if (!identifier) {
+    console.error(`Usage: teamclaude ${verb} <account-name|accountUuid>`);
     process.exit(1);
   }
 
-  const account = resolveAccount(config.accounts, name, argValue('--org'));
-  if (!account) {
-    console.error(`Account "${name}" not found`);
-    process.exit(1);
+  const { tenantManager, db } = await getDbAndTenantManager();
+  try {
+    const acct = findDefaultAccount(tenantManager, identifier);
+    if (!acct) {
+      console.error(`Account "${identifier}" not found in default tenant`);
+      process.exit(1);
+    }
+    const accounts = await db.listAccounts('default');
+    const row = accounts.find(r => r.accountUuid === acct.accountUuid &&
+      (r.orgUuid || '') === (acct.orgUuid || '') &&
+      (r.orgName || '') === (acct.orgName || ''));
+    if (!row) {
+      console.error(`DB row for "${identifier}" not found`);
+      process.exit(1);
+    }
+    await db.upsertAccount({ ...row, disabled: !!disabled });
+    await tenantManager.reloadTenant('default');
+    console.log(`${disabled ? 'Disabled' : 'Enabled'} "${identifier}"`);
+  } finally {
+    await db.close();
   }
-
-  if (disabled) {
-    account.disabled = true;
-  } else {
-    delete account.disabled;
-  }
-  await saveConfig(config);
-  console.log(`${disabled ? 'Disabled' : 'Enabled'} account "${account.name}"`);
-  await notifyRunningServer(config);
 }
 
 // ── help ────────────────────────────────────────────────────
@@ -925,78 +998,6 @@ A running server re-syncs accounts from config on POST /teamclaude/reload
 
 Config: ${getConfigPath()}
 `);
-}
-
-// ── shared account upsert ────────────────────────────────────
-
-/** Short human label for an account's organization, for disambiguating names. */
-function orgLabel(a) {
-  return a.orgName || (a.orgUuid ? a.orgUuid.slice(0, 8) : 'org');
-}
-
-async function upsertOAuthAccount(config, name, creds, source = 'unknown') {
-  // Fetch profile to auto-name and deduplicate by account+org identity.
-  const userNamed = !!name;
-  const profile = await fetchProfile(creds.accessToken);
-  const profileOk = profile && !profile.error;
-
-  if (!profileOk) {
-    console.error(`Warning: could not fetch account profile — ${profile?.error || 'no token'}`);
-  }
-  if (!name && profile?.email) {
-    name = profile.email;
-    const tier = profile.hasClaudeMax ? 'Max' : profile.hasClaudePro ? 'Pro' : null;
-    if (tier) console.log(`Detected Claude ${tier} account: ${profile.email}`);
-  }
-  if (!name) {
-    const n = config.accounts.filter(a => a.name.startsWith('account-')).length + 1;
-    name = `account-${n}`;
-  }
-
-  const account = {
-    name,
-    type: 'oauth',
-    source,
-    accountUuid: profile?.accountUuid || null,
-    orgUuid: profile?.orgUuid || null,
-    orgName: profile?.orgName || null,
-    accessToken: creds.accessToken,
-    refreshToken: creds.refreshToken,
-    expiresAt: creds.expiresAt,
-  };
-
-  // Deduplicate by account+org identity (same email in a different org is a
-  // distinct account), then by name.
-  let idx = config.accounts.findIndex(a => sameIdentity(a, account));
-  if (idx < 0) idx = config.accounts.findIndex(a => a.name === name);
-
-  if (idx >= 0) {
-    // Same account+org: refresh credentials and org info, but keep the existing
-    // display name and any disk-only fields (e.g. importFrom).
-    const prev = config.accounts[idx];
-    config.accounts[idx] = { ...prev, ...account, name: prev.name };
-    console.log(`Updated account "${prev.name}"`);
-  } else {
-    // New org for this person: if another entry shares the accountUuid, the bare
-    // email name would collide — disambiguate both with " (org)".
-    if (!userNamed && account.accountUuid) {
-      const collisions = config.accounts.filter(
-        a => a.accountUuid === account.accountUuid && !sameIdentity(a, account)
-      );
-      if (collisions.length > 0) {
-        for (const c of collisions) {
-          if (!c.name.includes(' (')) c.name = `${c.name} (${orgLabel(c)})`;
-        }
-        account.name = `${name} (${orgLabel(account)})`;
-      }
-    }
-    config.accounts.push(account);
-    console.log(`Added account "${account.name}"`);
-  }
-
-  await saveConfig(config);
-  console.log(`Saved to ${getConfigPath()}`);
-  await notifyRunningServer(config);
 }
 
 // ── config sync helpers ─────────────────────────────────────
@@ -1163,17 +1164,87 @@ function isProxyUp(port, timeout = 600) {
   });
 }
 
-function handleServerListenError(err, port) {
-  if (err.code === 'EADDRINUSE') {
-    console.error(`[TeamClaude] Port ${port} is already in use.`);
-    console.error('Another TeamClaude proxy may already be running.');
-    console.error('Check the existing server with: teamclaude status');
-    console.error(`Find the listener with: lsof -nP -iTCP:${port} -sTCP:LISTEN`);
-  } else if (err.code === 'EACCES') {
-    console.error(`[TeamClaude] Permission denied while listening on port ${port}.`);
-    console.error('Choose a non-privileged port in the TeamClaude config.');
-  } else {
-    console.error(`[TeamClaude] Failed to listen on port ${port}: ${err.message}`);
+// ── tenant ─────────────────────────────────────────────────
+
+async function tenantCommand(args) {
+  const sub = args[0];
+  const config = await loadOrCreateConfig();
+  const { createPostgresDb } = await import('./db-postgres.js');
+  const { createMemoryDb } = await import('./db-memory.js');
+  const { createTenantOps } = await import('./tenant-ops.js');
+  const dbUrl = config.db?.url || process.env.TEAMCLAUDE_DB_URL;
+  const adapter = process.env.TEAMCLAUDE_DB_ADAPTER || (dbUrl ? 'postgres' : 'memory');
+  const db = adapter === 'postgres'
+    ? createPostgresDb({ url: dbUrl, schema: config.db?.schema || 'teamclaude' })
+    : createMemoryDb();
+  await db.init();
+  const ops = createTenantOps({ db });
+
+  try {
+    switch (sub) {
+      case 'create': {
+        const id = args[1];
+        const nameFlag = args.indexOf('--name');
+        const displayName = nameFlag !== -1 ? args[nameFlag + 1] : id;
+        const t = await ops.createTenant({ id, displayName });
+        console.log(`Created tenant ${t.id} (${t.displayName})`);
+        break;
+      }
+      case 'list': {
+        const all = await ops.listTenants();
+        for (const t of all) {
+          console.log(`${t.disabled ? '✗' : '✓'}  ${t.id}\t${t.displayName}`);
+        }
+        break;
+      }
+      case 'show': {
+        const t = await ops.getTenant(args[1]);
+        if (!t) { console.error('Tenant not found'); process.exit(1); }
+        console.log(JSON.stringify(t, null, 2));
+        break;
+      }
+      case 'remove': {
+        await ops.removeTenant(args[1]);
+        console.log(`Removed ${args[1]}`);
+        break;
+      }
+      case 'set': {
+        if (args[1] !== 'disabled') {
+          console.error('Usage: teamclaude tenant set disabled <id> <true|false>');
+          process.exit(1);
+        }
+        await ops.setDisabled(args[2], args[3] === 'true');
+        console.log(`Set ${args[2]} disabled=${args[3]}`);
+        break;
+      }
+      case 'invite': {
+        const id = args[1];
+        const labelFlag = args.indexOf('--label');
+        const label = labelFlag !== -1 ? args[labelFlag + 1] : null;
+        const inv = await ops.createInvite(id, { label });
+        const url = `${process.env.TEAMCLAUDE_PUBLIC_URL || 'http://localhost:3456'}/onboard?t=${inv.token}`;
+        console.log(`Invite token: ${inv.token}`);
+        console.log(`Send this URL to the user:\n  ${url}`);
+        break;
+      }
+      case 'invites': {
+        const list = await ops.listInvites(args[1]);
+        for (const inv of list) {
+          const status = inv.consumedAt ? 'consumed' : (inv.expiresAt < new Date() ? 'expired' : 'active');
+          console.log(`${inv.token}\t${status}\t${inv.label || ''}`);
+        }
+        break;
+      }
+      case 'invite-revoke': {
+        await ops.revokeInvite(args[1]);
+        console.log(`Revoked ${args[1]}`);
+        break;
+      }
+      default:
+        console.error(`Usage: teamclaude tenant <create|list|show|remove|set|invite|invites|invite-revoke> [...]`);
+        process.exit(1);
+    }
+  } finally {
+    await db.close();
   }
-  process.exit(1);
 }
