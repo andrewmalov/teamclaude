@@ -6,6 +6,7 @@ import { ensureCerts, createConnectHandler } from './mitm.js';
 import { patchAccountUuid } from './account-uuid-rewrite.js';
 import { BodyWriter } from './request-log.js';
 import { upstreamFetch } from './upstream-fetch.js';
+import { startOnboarding } from './oauth-onboard.js';
 
 
 const HOP_BY_HOP_HEADERS = new Set([
@@ -16,6 +17,64 @@ const HOP_BY_HOP_HEADERS = new Set([
 function authError(res, status, type, message) {
   res.writeHead(status, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify({ type: 'error', error: { type, message } }));
+}
+
+async function findInviteAcrossTenants(db, inviteToken) {
+  for (const t of await db.listTenants()) {
+    for (const inv of await db.listInvites(t.id)) {
+      if (inv.token === inviteToken) return inv;
+    }
+  }
+  return null;
+}
+
+async function handleOnboard(req, res, config) {
+  const url = new URL(req.url, 'http://x');
+  const inviteToken = url.searchParams.get('t');
+  const publicUrl = config.publicUrl || 'http://localhost:3456';
+
+  if (req.method !== 'GET') {
+    res.writeHead(405);
+    return res.end();
+  }
+  if (url.pathname === '/onboard/done') {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    return res.end('<!doctype html><meta charset=utf-8><h1>Account connected</h1><p>You can close this tab.</p>');
+  }
+  if (!inviteToken) {
+    res.writeHead(400);
+    return res.end('Missing t');
+  }
+
+  const invite = await findInviteAcrossTenants(config._db, inviteToken);
+  if (!invite) { res.writeHead(404); return res.end('Invite not found'); }
+  if (invite.expiresAt < new Date()) { res.writeHead(410); return res.end('Invite expired'); }
+
+  if (url.pathname === '/onboard') {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    return res.end(`<!doctype html><meta charset=utf-8>
+<title>Connect your Claude account</title>
+<h1>Connect your Claude account</h1>
+<p>Tenant: ${invite.tenantId}${invite.label ? ' — ' + invite.label : ''}</p>
+<p><a href="/onboard/start?t=${inviteToken}"><button>Connect Claude</button></a></p>`);
+  }
+
+  if (url.pathname === '/onboard/start') {
+    const redirectUri = `${publicUrl}/onboard/callback`;
+    try {
+      const { authUrl } = await startOnboarding(config._db, inviteToken, { redirectUri });
+      res.writeHead(302, { Location: authUrl });
+      return res.end();
+    } catch (err) {
+      console.error('[onboard] start failed:', err);
+      res.writeHead(500, { 'Content-Type': 'text/plain' });
+      return res.end(`Failed to start onboarding: ${err.message}`);
+    }
+  }
+
+  // /onboard/callback handled in Task 16
+  res.writeHead(404);
+  res.end('Not found');
 }
 
 /**
@@ -33,7 +92,7 @@ function authError(res, status, type, message) {
  * deferred to a follow-up.
  *
  * @param {ReturnType<typeof import('./tenant-manager.js').createTenantManager>|import('./account-manager.js').AccountManager} tenantManagerOrAm
- * @param {{internalApiKey?: string, upstream?: string, logDir?: string|null, listen?: string}} config
+ * @param {{internalApiKey?: string, upstream?: string, logDir?: string|null, listen?: string, publicUrl?: string, _db?: any}} config
  */
 export function createProxyServer(tenantManagerOrAm, config, hooks = {}, sx = null) {
   const upstream = config.upstream || 'https://api.anthropic.com';
@@ -72,6 +131,13 @@ export function createProxyServer(tenantManagerOrAm, config, hooks = {}, sx = nu
       let accountManager;
       const remoteAddr = req.socket.remoteAddress;
       const isLocal = remoteAddr === '127.0.0.1' || remoteAddr === '::1' || remoteAddr === '::ffff:127.0.0.1';
+
+      // /onboard paths are public invite-flow endpoints, guarded by an invite
+      // token (not by X-Internal-Key / X-Tenant-Id). Hand them off before the
+      // auth gate.
+      if (req.url && req.url.startsWith('/onboard')) {
+        return handleOnboard(req, res, config);
+      }
 
       if (isMultiTenant) {
         const tenantManager = tenantManagerOrAm;
